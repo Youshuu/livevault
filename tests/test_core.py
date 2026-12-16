@@ -316,7 +316,10 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*[work() for _ in range(8)])
         starts.sort()
         gaps = [b - a for a, b in zip(starts, starts[1:])]
-        self.assertGreaterEqual(min(gaps), 0.04, f"hubo una rafaga: {gaps}")
+        # En Windows el temporizador del event loop puede despertar unos ms antes de lo
+        # pedido (en el runner de CI se han visto ~12 ms con sleep(0.05)). El umbral solo
+        # debe distinguir turnos reservados de la rafaga antigua, donde el hueco era ~0.
+        self.assertGreaterEqual(min(gaps), 0.025, f"hubo una rafaga: {gaps}")
         self.assertGreaterEqual(starts[-1] - starts[0], 0.3, starts)
 
     async def test_pause_is_rechecked_after_waiting_for_the_semaphore(self):
