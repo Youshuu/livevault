@@ -95,6 +95,7 @@ check("panel con clave", code == 200 and b"LiveVault" in body and b"__TK_TOKEN__
 code, data = jget("/api/state")
 disk = data.get("disk") or {}
 check("state con users/disk/jobs", code == 200 and "users" in data and "disk" in data and "jobs" in data)
+check("state incluye finalizaciones activas", code == 200 and isinstance(data.get("finalizing"), int))
 check("state incluye actualizaciones", code == 200 and isinstance(data.get("update"), dict), data.get("update"))
 check("state version", data.get("app_version") == app.APP_VERSION, data.get("app_version"))
 
@@ -165,6 +166,16 @@ check("archivo en curso sin datos 503", code == 503 and "espera" in str(data.get
 a.db.x("DELETE FROM recordings WHERE id=?", (erid,))
 empty.unlink(missing_ok=True)
 
+# una grabacion en procesamiento no se debe poder borrar mientras _finalize la usa
+processing = folder / "processing.mp4"
+processing.write_bytes(b"x" * 512)
+prid = a.db.x("INSERT INTO recordings(user_id,path,started_at,status) VALUES(?,?,?,?)",
+              (uid, str(processing), "2026-01-01T00:00:00", "processing"))
+code, data = jget(f"/api/recordings/{prid}", method="DELETE")
+check("no borrar grabacion en procesamiento", code == 409 and processing.exists(), (code, data))
+a.db.x("DELETE FROM recordings WHERE id=?", (prid,))
+processing.unlink(missing_ok=True)
+
 code, _ = jget(f"/thumbs/{rid}")
 check("miniatura inexistente 404", code == 404, code)
 
@@ -202,6 +213,27 @@ if exe:
         time.sleep(0.5)
     check("trabajo terminado", job.get("state") == "done", job)
     check("copia reparada creada", bool((job.get("result") or {}).get("id")), job)
+    first_repaired = (job.get("result") or {}).get("id")
+
+    # reparar dos veces la misma fuente debe producir dos copias con nombres distintos,
+    # no dos filas apuntando al mismo archivo
+    code, data = jget(f"/api/recordings/{rid2}/repair", method="POST")
+    job_id = data.get("job") or ""
+    job = {}
+    end = time.time() + 90
+    while time.time() < end:
+        code, job = jget(f"/api/jobs/{job_id}")
+        if job.get("state") != "running":
+            break
+        time.sleep(0.5)
+    second_repaired = (job.get("result") or {}).get("id")
+    check("reparar dos veces no duplica la ruta",
+          job.get("state") == "done" and bool(second_repaired) and second_repaired != first_repaired,
+          (first_repaired, second_repaired, job))
+    if first_repaired and second_repaired:
+        paths = [a.db.q("SELECT path FROM recordings WHERE id=?", (i,))[0]["path"]
+                 for i in (first_repaired, second_repaired)]
+        check("las dos copias reparadas existen", paths[0] != paths[1] and all(Path(p).exists() for p in paths))
 
     # sesiones: dos trozos del mismo directo -> agrupados y unibles
     m1, m2 = folder / "s1.mp4", folder / "s2.mp4"

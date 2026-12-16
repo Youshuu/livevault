@@ -147,7 +147,7 @@ pre{background:#0b0d11;border:1px solid var(--line);border-radius:10px;padding:1
           stroke-width="19" stroke-linejoin="round"/>
   </svg>
   <h1>Live<span>Vault</span></h1>
-  <span id="chipVer" class="chip" title="Versión de LiveVault">v1.8.3</span>
+  <span id="chipVer" class="chip" title="Versión de LiveVault">v1.8.4</span>
   <span id="chipEngine" class="chip">motor…</span>
   <span id="chipFfmpeg" class="chip">ffmpeg…</span>
   <span id="chipDisk" class="chip" style="display:none">disco…</span>
@@ -368,7 +368,9 @@ const $ = s => document.querySelector(s);
 const TK = (document.querySelector('meta[name="tk-token"]') || {}).content || '';
 const withToken = u => u + (u.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(TK);
 const api = async (path, method = 'GET', body) => {
-  const r = await fetch(withToken(path), {method, headers: {'Content-Type': 'application/json', 'X-TK-Token': TK},
+  // La cabecera es suficiente: no poner la clave en la query de cada llamada (evita que
+  // aparezca en el historial, en referers o en el log de una excepcion del servidor).
+  const r = await fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-TK-Token': TK},
                                body: body ? JSON.stringify(body) : undefined});
   let data = {}; try { data = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error(data.error || ('Error ' + r.status));
@@ -469,12 +471,13 @@ function render() {
   g.innerHTML = users.map(u => {
     const rec = u.status === 'recording';
     const stats = rec
-      ? `<div class="stat"><small>Grabando</small><b>${fmtDur(u.rec_seconds)}</b></div>
-         <div class="stat"><small>Peso</small><b>${fmtBytes(u.rec_size)}</b></div>
+      ? `<div class="stat"><small>Grabando</small><b data-recsec>${fmtDur(u.rec_seconds)}</b></div>
+         <div class="stat"><small>Peso</small><b data-recsize>${fmtBytes(u.rec_size)}</b></div>
          <div class="stat"><small>Calidad</small><b>${esc(u.rec_quality)}</b></div>
-         ${u.rec_bitrate ? `<div class="stat"><small>Bitrate</small><b>${esc(u.rec_bitrate)}</b></div>` : ''}`
-      : `<div class="stat"><small>Revisado</small><b>${ago(u.last_check_ago)}</b></div>
-         <div class="stat"><small>Próxima</small><b>${u.enabled ? (u.next_check_in > 1 ? 'en ' + u.next_check_in + ' s' : 'ahora') : '—'}</b></div>`;
+         <div class="stat"><small>Bitrate</small><b data-recbitrate>${esc(u.rec_bitrate || '—')}</b></div>
+         <div class="stat"><small>Velocidad</small><b data-recspeed>${esc(u.rec_speed || '—')}</b></div>`
+      : `<div class="stat"><small>Revisado</small><b data-ago>${ago(u.last_check_ago)}</b></div>
+         <div class="stat"><small>Próxima</small><b data-next>${u.enabled ? (u.next_check_in > 1 ? 'en ' + u.next_check_in + ' s' : 'ahora') : '—'}</b></div>`;
     const viewers = (u.viewers != null && (u.live || rec)) ? `<div class="stat"><small>Espectadores</small><b>👁 ${u.viewers.toLocaleString('es')}</b></div>` : '';
     const total = `<div class="stat"><small>Guardado</small><b>${u.total_recordings} · ${fmtBytes(u.total_size)}</b></div>`;
     return `<div class="card ${u.status}" data-u="${esc(u.username)}">
@@ -496,6 +499,36 @@ function render() {
   }).join('');
 }
 
+// Los contadores cambian en cada sondeo, pero no justifican reconstruir todas las tarjetas.
+const stateSignature = data => JSON.stringify({
+  ...data,
+  users: (data.users || []).map(u => {
+    const {last_check_ago, next_check_in, rec_seconds, rec_size, rec_bitrate, rec_speed, ...rest} = u;
+    return rest;
+  })
+});
+
+function updateVolatile(data) {
+  const byName = new Map((data.users || []).map(u => [u.username, u]));
+  document.querySelectorAll('#grid .card[data-u]').forEach(card => {
+    const u = byName.get(card.dataset.u);
+    if (!u) return;
+    const put = (sel, val) => {
+      const el = card.querySelector(sel);
+      if (el && el.textContent !== val) el.textContent = val;
+    };
+    if (u.status === 'recording') {
+      put('[data-recsec]', fmtDur(u.rec_seconds));
+      put('[data-recsize]', fmtBytes(u.rec_size));
+      put('[data-recbitrate]', u.rec_bitrate || '—');
+      put('[data-recspeed]', u.rec_speed || '—');
+    } else {
+      put('[data-ago]', ago(u.last_check_ago));
+      put('[data-next]', u.enabled ? (u.next_check_in > 1 ? 'en ' + u.next_check_in + ' s' : 'ahora') : '—');
+    }
+  });
+}
+
 async function poll() {
   if (window.__quit) return;
   if (polling) return;
@@ -504,9 +537,10 @@ async function poll() {
     const data = await api('/api/state');
     state = data;
     if (data.app_version) $('#chipVer').textContent = 'v' + data.app_version;
-    const sig = JSON.stringify(data);
-    if (sig !== lastSig) { lastSig = sig; render(); }
-    if (openUser && (data.jobs > 0 || (state.users.find(u => u.username === openUser) || {}).status === 'recording')) loadRecs();
+    const sig = stateSignature(data);
+    if (sig !== lastSig) { lastSig = sig; render(); } else updateVolatile(data);
+    if (openUser && (data.jobs > 0 || data.finishing > 0 ||
+                     (state.users.find(u => u.username === openUser) || {}).status === 'recording')) loadRecs();
   } catch (e) {
     $('#banners').innerHTML = '<div class="banner warn">Sin conexión con el programa. Si lo cerraste, vuelve a abrirlo.</div>';
   } finally {
@@ -580,7 +614,8 @@ $('#dClearAll').onclick = async () => {
   if (!confirm(msg)) return;
   try {
     const r = await api(`/api/users/${openUser}/recordings?keep_favorites=1`, 'DELETE');
-    toast(`Borradas ${r.removed} grabaciones` + (r.kept ? ` · ${r.kept} favoritas conservadas` : ''));
+    toast(`Borradas ${r.removed} grabaciones` + (r.kept ? ` · ${r.kept} favoritas conservadas` : '') +
+          (r.failed ? ` · ${r.failed} no se pudieron borrar` : ''), !!r.failed);
     loadRecs(); poll();
   } catch (e) { toast(e.message, true); }
 };
@@ -596,41 +631,44 @@ function recRow(x, nested) {
       <button class="btn small" data-fav="${x.id}" data-val="${x.favorite ? 1 : 0}" title="${x.favorite ? 'Quitar de favoritas' : 'Marcar como favorita: no se borra al borrar todas'}">${x.favorite ? '★' : '☆'}</button>
       ${x.exists && x.status === 'recording' ? `<a class="btn small" href="${withToken('/files/' + x.id)}" target="_blank" title="Ver mientras se graba (empieza desde el principio; recarga para seguir)">👁 Ver</a>` : ''}
       ${x.exists && x.status !== 'recording' ? `<a class="btn small" href="${withToken('/files/' + x.id)}" target="_blank" title="Reproducir">▶</a> <a class="btn small" href="${withToken('/files/' + x.id + '?dl=1')}" title="Descargar">⬇</a>` : (x.exists ? '' : '<span style="color:var(--muted);font-size:12px">archivo no encontrado</span>')}
-      ${x.exists && x.status !== 'recording' ? `<button class="btn small" data-an="${x.id}" title="Analizar el video (detecta tramos congelados)">🔍</button>` : ''}
+      ${x.exists && x.status !== 'recording' && x.status !== 'processing' ? `<button class="btn small" data-an="${x.id}" title="Analizar el video (detecta tramos congelados)">🔍</button>` : ''}
       ${x.exists && x.status === 'done' ? `<button class="btn small" data-fix="${x.id}" title="Crear una copia sincronizada (recorta el final sin imagen o regenera las marcas de tiempo)">🛠</button>` : ''}
-      ${x.status !== 'recording' ? `<button class="btn small danger" data-del="${x.id}" title="Borrar">🗑</button>` : ''}</td></tr>`;
+      ${x.status !== 'recording' && x.status !== 'processing' ? `<button class="btn small danger" data-del="${x.id}" title="Borrar">🗑</button>` : ''}</td></tr>`;
 }
 
 async function loadRecs() {
   if (!openUser || recsBusy) return;
   const who = openUser;
   recsBusy = true;
-  let data; try { data = await api(`/api/users/${who}/recordings`); } catch (e) { recsBusy = false; return; }
-  if (who !== openUser) { recsBusy = false; return; }
-  const r = data.recordings || [];
-  recsCache = r;
-  const sessions = data.sessions && data.sessions.length ? data.sessions
-    : r.map(x => ({id:'', files:[x], count:1, started_at:x.started_at, duration_sec:x.duration_sec,
-                   size_bytes:x.size_bytes, status:x.status, can_merge:false}));
-  const done = sessions.filter(s => s.status === 'done');
-  $('#dSum').innerHTML =
-    `<div><small>Directos</small><b>${done.length}</b></div>` +
-    `<div><small>Archivos</small><b>${r.length}</b></div>` +
-    `<div><small>Duración total</small><b>${fmtDur(done.reduce((a, s) => a + s.duration_sec, 0))}</b></div>` +
-    `<div><small>Peso total</small><b>${fmtBytes(done.reduce((a, s) => a + s.size_bytes, 0))}</b></div>`;
-  $('#dEmpty').style.display = r.length ? 'none' : 'block';
-  $('#dRows').innerHTML = sessions.map(s => {
-    if (s.count <= 1) return recRow(s.files[0], false);
-    const head = `<tr class="sessrow"><td colspan="7"><div class="sessline">
-      <b>🎬 Directo</b><span>${esc(fmtDate(s.started_at))}</span>
-      <span>${s.count} archivos · ${fmtDur(s.duration_sec)} · ${fmtBytes(s.size_bytes)}</span>
-      <span class="spacer"></span>
-      ${s.can_merge ? `<button class="btn small" data-merge="${s.id}" data-count="${s.count}" title="Unir los trozos en un solo archivo, sin recodificar">🔗 Unir</button>`
-                    : `<span>${s.status === 'done' ? 'no se puede unir' : 'en curso'}</span>`}
-      </div></td></tr>`;
-    return head + s.files.map(f => recRow(f, true)).join('');
-  }).join('');
-  recsBusy = false;
+  try {
+    let data; try { data = await api(`/api/users/${who}/recordings`); } catch (e) { return; }
+    if (who !== openUser) return;
+    const r = data.recordings || [];
+    recsCache = r;
+    const sessions = data.sessions && data.sessions.length ? data.sessions
+      : r.map(x => ({id:'', files:[x], count:1, started_at:x.started_at, duration_sec:x.duration_sec,
+                     size_bytes:x.size_bytes, status:x.status, can_merge:false}));
+    const done = sessions.filter(s => s.status === 'done');
+    $('#dSum').innerHTML =
+      `<div><small>Directos</small><b>${done.length}</b></div>` +
+      `<div><small>Archivos</small><b>${r.length}</b></div>` +
+      `<div><small>Duración total</small><b>${fmtDur(done.reduce((a, s) => a + s.duration_sec, 0))}</b></div>` +
+      `<div><small>Peso total</small><b>${fmtBytes(done.reduce((a, s) => a + s.size_bytes, 0))}</b></div>`;
+    $('#dEmpty').style.display = r.length ? 'none' : 'block';
+    $('#dRows').innerHTML = sessions.map(s => {
+      if (s.count <= 1) return recRow(s.files[0], false);
+      const head = `<tr class="sessrow"><td colspan="7"><div class="sessline">
+        <b>🎬 Directo</b><span>${esc(fmtDate(s.started_at))}</span>
+        <span>${s.count} archivos · ${fmtDur(s.duration_sec)} · ${fmtBytes(s.size_bytes)}</span>
+        <span class="spacer"></span>
+        ${s.can_merge ? `<button class="btn small" data-merge="${s.id}" data-count="${s.count}" title="Unir los trozos en un solo archivo, sin recodificar">🔗 Unir</button>`
+                      : `<span>${s.status === 'done' ? 'no se puede unir' : 'en curso'}</span>`}
+        </div></td></tr>`;
+      return head + s.files.map(f => recRow(f, true)).join('');
+    }).join('');
+  } finally {
+    recsBusy = false;
+  }
 }
 $('#dRows').addEventListener('click', async ev => {
   const fav = ev.target.closest('[data-fav]');

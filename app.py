@@ -30,6 +30,7 @@ import logging.handlers
 import mimetypes
 import os
 import platform
+import queue
 import random
 import re
 import secrets
@@ -53,7 +54,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 FROZEN = bool(getattr(sys, "frozen", False))
 WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if WIN else 0
@@ -380,6 +381,14 @@ class _RedactFilter(logging.Filter):
             clean = redact(msg)
             if clean != msg:
                 record.msg, record.args = clean, ()
+            # El traceback no pasa por getMessage(): logging lo agrega despues. Redactarlo
+            # aqui evita que una excepcion con una URL/token acabe en errores.log.
+            if record.exc_info and not record.exc_text:
+                record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+            elif record.exc_text:
+                record.exc_text = redact(record.exc_text)
+            if record.stack_info:
+                record.stack_info = redact(record.stack_info)
         except Exception:
             pass
         return True
@@ -420,6 +429,7 @@ _TG_TOKEN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
 _AUTH = re.compile(r"(authorization\s*[:=]\s*(?:bearer|bot)\s+)[^\s,\"']+", re.I)
 _HOOK_PATH = re.compile(r"(discord(?:app)?\.com/api/webhooks/|slack\.com/services/|hooks\.slack\.com/services/)"
                         r"[^\s\"']+", re.I)
+_LOCAL_TOKEN = re.compile(r"([?&](?:t|token|tk_token)=)[^&\s\"']+", re.I)
 
 
 def redact(text: str) -> str:
@@ -429,6 +439,7 @@ def redact(text: str) -> str:
     text = _TG_TOKEN.sub("bot<redactado>", text)
     text = _AUTH.sub(r"\1<redactado>", text)
     text = _HOOK_PATH.sub(r"\1<redactado>", text)      # el secreto del webhook va en la ruta
+    text = _LOCAL_TOKEN.sub(r"\1<redactado>", text)    # ?t= del panel en rutas locales
     return _PROXY_CRED.sub(r"\1<redactado>@", text)
 
 
@@ -806,6 +817,9 @@ class Pusher:
 
     def __init__(self, settings: Settings):
         self.s = settings
+        self._queue: queue.Queue = queue.Queue(maxsize=100)
+        self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
 
     def configured(self) -> dict[str, bool]:
         return {"ntfy": bool(self.s.get("push_ntfy_topic").strip()),
@@ -815,7 +829,30 @@ class Pusher:
     def send(self, kind: str, title: str, msg: str, image: Optional[Path] = None) -> None:
         if kind not in PUSH_KINDS or self.s.get("push_" + kind) != "1" or not any(self.configured().values()):
             return
-        threading.Thread(target=self.send_sync, args=(kind, title, msg, image), daemon=True, name="push").start()
+        self._ensure_worker()
+        try:
+            self._queue.put_nowait((kind, title, msg, image))
+        except queue.Full:
+            log.warning("La cola de avisos esta llena; se descarta uno (%s)", kind)
+
+    def _ensure_worker(self) -> None:
+        """Un solo hilo de avisos: una rafaga no debe crear decenas de hilos."""
+        if self._worker is not None and self._worker.is_alive():
+            return
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="push")
+                self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            kind, title, msg, image = self._queue.get()
+            try:
+                self.send_sync(kind, title, msg, image)
+            except Exception:
+                log.warning("Fallo inesperado enviando un aviso\n%s", redact(traceback.format_exc()))
+            finally:
+                self._queue.task_done()
 
     @staticmethod
     def _retry(fn, attempts: int = 2) -> str:
@@ -971,33 +1008,62 @@ class NetGate:
         self._limit = limit
         self._min_gap = min_gap
         self._sem: Optional[asyncio.Semaphore] = None
+        self._pace_lock: Optional[asyncio.Lock] = None
+        self._next_slot = 0.0
         self.block_until = 0.0
-        self._last = 0.0
 
     def _semaphore(self) -> asyncio.Semaphore:
         if self._sem is None:                       # se crea dentro del bucle en uso
             self._sem = asyncio.Semaphore(self._limit)
         return self._sem
 
+    def _pacer(self) -> asyncio.Lock:
+        if self._pace_lock is None:                 # protege la reserva del siguiente turno
+            self._pace_lock = asyncio.Lock()
+        return self._pace_lock
+
     def blocked_for(self) -> float:
         return max(0.0, self.block_until - time.time())
 
+    @staticmethod
+    def _blocked_error(left: float) -> EngineError:
+        err = EngineError("blocked", "TikTok esta limitando las consultas; se reanuda en "
+                                      f"{int(left)} s.")
+        err.paused = True
+        return err
+
     async def __aenter__(self) -> "NetGate":
         if self.blocked_for() > 0:
-            err = EngineError("blocked", "TikTok esta limitando las consultas; se reanuda en "
-                                         f"{int(self.blocked_for())} s.")
-            err.paused = True
-            raise err
-        await self._semaphore().acquire()
-        if self._min_gap:
-            wait = self._last + self._min_gap - time.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._last = time.time()
-        return self
+            raise self._blocked_error(self.blocked_for())
+        sem = self._semaphore()
+        await sem.acquire()
+        try:
+            # La pausa puede activarse mientras esta consulta estaba en cola. Hay que
+            # comprobarla otra vez con el permiso ya adquirido, no solo antes de esperar.
+            if self.blocked_for() > 0:
+                raise self._blocked_error(self.blocked_for())
+            if self._min_gap:
+                loop = asyncio.get_running_loop()
+                # Reservar un turno (no solo mirar el ultimo): si varias tareas leen el
+                # mismo reloj dormirian a la vez y saldrian en rafaga.
+                async with self._pacer():
+                    now = loop.time()
+                    slot = max(now, self._next_slot)
+                    self._next_slot = slot + self._min_gap
+                wait = slot - loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if self.blocked_for() > 0:
+                    raise self._blocked_error(self.blocked_for())
+            return self
+        except BaseException:
+            sem.release()                           # cancelacion o pausa: no filtrar el permiso
+            raise
 
     async def __aexit__(self, *exc) -> None:
-        self._semaphore().release()
+        sem = self._sem
+        if sem is not None:
+            sem.release()
 
 
 GATE = NetGate(4, 0.35)      # separacion minima: 11 usuarios a la vez no deben salir en rafaga
@@ -1339,11 +1405,14 @@ def analysis_fields(h: dict) -> tuple:
 
 
 def repair_video(exe: str, src: Path, dst: Path, frames: int, duration: float,
-                 progress=None, video_secs: float = 0.0, tail_secs: float = 0.0) -> bool:
+                 progress=None, video_secs: float = 0.0, tail_secs: float = 0.0,
+                 video_end: float = 0.0) -> bool:
     """Copia sincronizada del video, sin tocar el original.
 
     - Si el video termina antes que el audio (`tail_secs`, TikTok dejo de mandar imagen), se
-      recorta el final sin imagen con copia directa: rapido y sin perder calidad.
+      recorta el final sin imagen con copia directa: rapido y sin perder calidad. El corte usa
+      la marca de fin ABSOLUTA del video (`video_end`), no solo su duracion: si el video empieza
+      despues que el audio, restar solo `video_secs` cortaria imagen real.
     - Si no, se recodifica el video a ritmo constante usando los fps reales del tramo de video.
       Antes se usaba `frames / duracion total`: con audio de mas el video salia ~9 % lento y
       seguia desincronizado. `progress(fraccion, segundos)` permite mostrar el avance real.
@@ -1355,9 +1424,10 @@ def repair_video(exe: str, src: Path, dst: Path, frames: int, duration: float,
     tmp.unlink(missing_ok=True)
     trim = tail_secs > 3 and span > 1
     if trim:
+        end_at = video_end if video_end > 1 else span
         cmd = [exe, "-hide_banner", "-nostats", "-loglevel", "error", "-y", "-i", str(src),
                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-               "-t", f"{max(0.0, span - 0.05):.3f}", "-movflags", "+faststart",
+               "-t", f"{max(0.0, end_at - 0.05):.3f}", "-movflags", "+faststart",
                "-progress", "pipe:1", str(tmp)]
     else:
         cmd = [exe, "-hide_banner", "-nostats", "-loglevel", "error", "-y", "-i", str(src),
@@ -1516,6 +1586,16 @@ def unique_path(folder: Path, stem: str, suffix: str) -> Path:
         p = folder / f"{stem}_{n}{suffix}"
         n += 1
     return p
+
+
+def _safe_unlink(path: Path) -> bool:
+    """Borra un archivo y devuelve si ya no existe. Un fallo NO debe borrar su fila de la BD."""
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError as e:
+        log.warning("No se pudo borrar %s: %s; se conserva en la lista", path, e)
+        return False
 
 
 def avatar_path(username: str) -> Path:
@@ -1803,7 +1883,9 @@ class Engine:
                 log.warning("[%s] Via user/room tambien fallo\n%s", username, redact(traceback.format_exc()))
         if not cands and self.s.get("ytdlp_fallback") == "1" and (first_err is None or first_err.kind != "missing"):
             try:
-                cands = await asyncio.to_thread(ytdlp_candidates, username, pref)
+                cands = await asyncio.to_thread(ytdlp_candidates, username, pref,
+                                                self.s.get("proxy").strip(),
+                                                self.s.get("session_id").strip())
                 if cands:
                     log.warning("[%s] Motor principal sin stream; usando yt-dlp como respaldo.", username)
             except Exception:
@@ -1818,9 +1900,13 @@ class Engine:
         return StreamInfo(cands, viewers, title)
 
 
-def ytdlp_candidates(username: str, pref: str) -> list[Candidate]:
+def ytdlp_candidates(username: str, pref: str, proxy: str = "", session_id: str = "") -> list[Candidate]:
     import yt_dlp  # type: ignore
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 20}
+    if proxy:
+        opts["proxy"] = proxy
+    if session_id:
+        opts["http_headers"] = {"User-Agent": USER_AGENT, "Cookie": f"sessionid={session_id}"}
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(f"https://www.tiktok.com/@{username}/live", download=False)
     fmts = [f for f in (info.get("formats") or []) if f.get("url")]
@@ -1886,6 +1972,8 @@ class UserState:
 
 
 class Manager:
+    MEDIA_SLOTS = 2                 # ffprobe/ffmpeg de finalizacion: no inundar disco/CPU al cerrar directos
+
     def __init__(self, db: DB, settings: Settings, engine: Engine):
         self.db, self.s, self.engine = db, settings, engine
         self.users: dict[str, UserState] = {}
@@ -1908,6 +1996,8 @@ class Manager:
         self._totals: dict[int, dict] = {}
         self._totals_at = 0.0
         self._finalizing: set[int] = set()
+        self._finalizing_lock = threading.Lock()
+        self._media_slots: Optional[asyncio.Semaphore] = None
         # fallos seguidos de TikTok (vacio/429) sumados entre todos los usuarios: si varios
         # fallan a la vez no es cosa de uno, es que TikTok esta frenando las consultas
         self._strikes = 0
@@ -2066,10 +2156,28 @@ class Manager:
                     last = min(last, r["id"])
                     out = THUMB_DIR / f"{r['id']}.jpg"
                     if not out.exists() and Path(r["path"]).exists():
-                        await asyncio.to_thread(make_thumb, exe, Path(r["path"]), r["duration_sec"] or 0, out)
+                        await self._run_media(make_thumb, exe, Path(r["path"]), r["duration_sec"] or 0, out)
                         done += 1
         except Exception:
             log.warning("No se pudieron generar miniaturas antiguas\n%s", traceback.format_exc())
+
+    def _media_semaphore(self) -> asyncio.Semaphore:
+        if self._media_slots is None:               # se crea dentro del bucle en uso
+            self._media_slots = asyncio.Semaphore(max(1, self.MEDIA_SLOTS))
+        return self._media_slots
+
+    async def _run_media(self, fn, *args, **kwargs):
+        """Trabajo pesado de ffmpeg/finalizacion con un cupo acotado por Manager."""
+        async with self._media_semaphore():
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+    def is_finalizing(self, rec_id: int) -> bool:
+        with self._finalizing_lock:
+            return rec_id in self._finalizing
+
+    def finalizing_count(self) -> int:
+        with self._finalizing_lock:
+            return len(self._finalizing)
 
     def _spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -2147,7 +2255,7 @@ class Manager:
                 u.last_live_at = now
                 if u.recording and u.session_id and u.viewers:
                     u.session_peak = max(u.session_peak or 0, u.viewers)
-                if ((u.auto_record or u.force) and not u.recording and not u.suppress
+                if (u.enabled and (u.auto_record or u.force) and not u.recording and not u.suppress
                         and now >= u.cooldown_until):
                     if self.low_space:
                         u.error = (f"Quedan {self.free_gb:.1f} GB libres: no se inicia la grabacion. "
@@ -2155,7 +2263,7 @@ class Manager:
                         u.error_kind = "disk"
                     else:
                         self._start_recording(u)   # el aviso sale cuando la grabacion realmente arranca
-                elif not (u.auto_record or u.force) and not u.recording and not u.notified_live:
+                elif u.enabled and not (u.auto_record or u.force) and not u.recording and not u.notified_live:
                     u.notified_live = True
                     self._mark_notified(u, s.room_id)
                     self.notify("🔴 En vivo", f"{self.who(u)} está transmitiendo (grabación automática desactivada).", "live", u.username)
@@ -2296,7 +2404,7 @@ class Manager:
             for _ in range(180):
                 if self.stopping:
                     return
-                if not any(rid in self._finalizing for rid in rec_ids):
+                if not any(self.is_finalizing(rid) for rid in rec_ids):
                     break
                 await asyncio.sleep(1)
             if u.session_reported == session_id:
@@ -2320,8 +2428,8 @@ class Manager:
 
     # -- grabacion --------------------------------------------------------
     def _start_recording(self, u: UserState) -> None:
-        if u.recording or self.users.get(u.username) is not u:
-            return                              # ya graba, o el usuario se borro mientras se consultaba
+        if not u.enabled or u.recording or self.users.get(u.username) is not u:
+            return                              # pausado, ya graba, o se borro mientras se consultaba
         u.recording = True
         u.stop_req = False
         u.task = self._spawn(self._record(u))
@@ -2443,15 +2551,23 @@ class Manager:
 
     async def _confirm_offline(self, u: UserState) -> bool:
         """Tras terminar ffmpeg: ¿de verdad acabo el live? (TikTok a veces corta y reconecta)."""
-        for _ in range(3):
+        offline = 0
+        for attempt in range(3):
             s = await self._safe_status(u)
-            if s is not None and s.is_live:
-                return False
-            await self._sleep(u, 6)
+            if s is not None:
+                if s.is_live:
+                    return False
+                offline += 1
+                if offline >= 2:
+                    u.live = False
+                    return True
             if u.stop_req or self.stopping:
                 return True
-        u.live = False
-        return True
+            if attempt < 2:
+                await self._sleep(u, 6)
+        # Sin datos suficientes (red/pausa global) NO se declara terminado el directo.
+        # Se deja u.live como estaba y _record puede seguir reintentando.
+        return False
 
     def _build_cmd(self, exe: str, cand: Candidate, out: Path) -> list[str]:
         cmd = [exe, "-hide_banner", "-loglevel", "warning", "-nostats", "-progress", "pipe:1", "-y"]
@@ -2647,9 +2763,10 @@ class Manager:
     async def _finalize(self, rec_id: int, path: Path, started: Optional[datetime], secs: float,
                         quality: str = "", username: str = "", raw_user: str = "") -> None:
         """Valida, mide y deja el archivo final. Con mp4 fragmentado no hay remux: se graba ya en mp4."""
-        if rec_id in self._finalizing:              # recuperacion y cierre a la vez: no duplicar
-            return
-        self._finalizing.add(rec_id)
+        with self._finalizing_lock:
+            if rec_id in self._finalizing:          # recuperacion y cierre a la vez: no duplicar
+                return
+            self._finalizing.add(rec_id)
         try:
             exe = find_ffmpeg(self.s)
             min_bytes = self.s.int("min_keep_kb", 0, 10_000_000) * 1024
@@ -2663,7 +2780,7 @@ class Manager:
                 self._totals_at = 0.0
                 return
             self.db.x("UPDATE recordings SET status='processing' WHERE id=?", (rec_id,))
-            dur = await asyncio.to_thread(probe_duration, exe, path) if exe else None
+            dur = await self._run_media(probe_duration, exe, path) if exe else None
             final, note = path, ""
             if path.suffix.lower() == ".mkv" and self.s.get("final_format") == "mp4" and exe:
                 # solo para grabaciones antiguas o si se cambio el formato a mitad: hoy se graba en mp4
@@ -2672,7 +2789,7 @@ class Manager:
                 tmp.unlink(missing_ok=True)
                 timeout = int(max(300, min(3600, (dur or secs or 0) * 2 + 120)))
                 try:
-                    r = await asyncio.to_thread(
+                    r = await self._run_media(
                         sp_run,
                         [exe, "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-c", "copy",
                          "-movflags", "+faststart", str(tmp)],
@@ -2705,7 +2822,7 @@ class Manager:
             thumb = THUMB_DIR / f"{rec_id}.jpg"
             try:
                 if exe:
-                    await asyncio.to_thread(make_thumb, exe, final, dur or secs, thumb)
+                    await self._run_media(make_thumb, exe, final, dur or secs, thumb)
             except Exception:
                 log.warning("No se pudo crear la miniatura\n%s", traceback.format_exc())
             if username:
@@ -2714,7 +2831,7 @@ class Manager:
             health = ""
             try:
                 if exe and dur and dur > 5:
-                    h = await asyncio.to_thread(analyze_video, exe, final, dur)
+                    h = await self._run_media(analyze_video, exe, final, dur)
                     self.db.x("UPDATE recordings SET codec=?, width=?, height=?, fps=?, frames=?, "
                               "frozen_secs=?, ts_bad=?, analyzed_at=? WHERE id=?",
                               (*analysis_fields(h), rec_id))
@@ -2759,7 +2876,8 @@ class Manager:
             except Exception:
                 pass
         finally:
-            self._finalizing.discard(rec_id)
+            with self._finalizing_lock:
+                self._finalizing.discard(rec_id)
 
     async def recover_unfinished(self) -> None:
         """Si el programa se cerro mientras grababa, rescata lo que quedo en disco."""
@@ -2822,7 +2940,7 @@ class Manager:
                     continue
                 if self.db.q("SELECT 1 FROM recordings WHERE path=?", (str(p),)):
                     continue
-                dur = await asyncio.to_thread(probe_duration, exe, p) if exe else None
+                dur = await self._run_media(probe_duration, exe, p) if exe else None
                 if not dur or dur < 5:
                     continue
                 rid = self.db.x(
@@ -2832,7 +2950,7 @@ class Manager:
                      datetime.now().isoformat(timespec="seconds"), dur, st.st_size, "done", "",
                      "Recuperada al iniciar"))
                 if exe:
-                    await asyncio.to_thread(make_thumb, exe, p, dur, THUMB_DIR / f"{rid}.jpg")
+                    await self._run_media(make_thumb, exe, p, dur, THUMB_DIR / f"{rid}.jpg")
                 known.add(key)
                 imported += 1
                 log.info("Grabacion huerfana recuperada: %s", p.name)
@@ -2868,7 +2986,7 @@ class Manager:
                             "libera espacio o cambia la retencion en Ajustes.", "problem")
             elif self.free_gb is not None:
                 self.notify("💾 Espacio recuperado", f"Quedan {self.free_gb:.1f} GB libres; se reanudan las grabaciones.")
-        dest = self.db.backup_if_due(BACKUP_DIR, 7)
+        dest = await asyncio.to_thread(self.db.backup_if_due, BACKUP_DIR, 7)
         if dest is not None:
             log.info("Copia de seguridad de la base de datos: %s", dest.name)
         max_gb = float(self.s.int("max_total_gb", 0, 1_000_000))
@@ -2879,7 +2997,7 @@ class Manager:
                          "WHERE status='done' AND favorite=0 ORDER BY id ASC")
         cutoff = time.time() - days * 86400 if days > 0 else None
         total = sum(r["size_bytes"] or 0 for r in rows)
-        removed = 0
+        removed = failed = 0
         for r in rows:
             if self.stopping:
                 return
@@ -2892,35 +3010,47 @@ class Manager:
             too_big = max_gb > 0 and total > max_gb * 1e9
             if not (too_old or too_big):
                 continue
-            self._purge_recording(r["id"], Path(r["path"]))
-            total -= r["size_bytes"] or 0
-            removed += 1
-        if removed:
-            log.info("Limpieza automatica: %d grabaciones borradas", removed)
+            if self.is_finalizing(int(r["id"])):
+                continue
+            if self._purge_recording(r["id"], Path(r["path"])):
+                total -= r["size_bytes"] or 0
+                removed += 1
+            else:
+                failed += 1
+        if removed or failed:
+            log.info("Limpieza automatica: %d grabaciones borradas, %d conservadas por error al borrar",
+                     removed, failed)
 
-    def _purge_recording(self, rec_id: int, path: Path) -> None:
+    def _purge_recording(self, rec_id: int, path: Path) -> bool:
+        """Borra archivo y fila solo si el archivo ya no existe. Devuelve si tuvo exito."""
+        if not _safe_unlink(path):
+            return False
         try:
-            path.unlink(missing_ok=True)
-        except OSError as e:
-            log.warning("No se pudo borrar %s: %s", path, e)
-        (THUMB_DIR / f"{rec_id}.jpg").unlink(missing_ok=True)
+            (THUMB_DIR / f"{rec_id}.jpg").unlink(missing_ok=True)
+        except OSError:
+            pass                                    # una miniatura huerfana no impide liberar el video
         self.db.x("DELETE FROM recordings WHERE id=?", (rec_id,))
         self._totals_at = 0.0
+        return True
 
     # -- comandos desde la interfaz --------------------------------------
     async def record_now(self, name: str) -> dict:
         u = self.users.get(name)
         if not u:
             return {"ok": False, "msg": "Usuario no encontrado"}
+        if not u.enabled:
+            return {"ok": False, "msg": "El usuario esta pausado. Reanudalo para poder grabar."}
         if u.recording:
             return {"ok": True, "msg": "Ya esta grabando"}
         if self.low_space:
             return {"ok": False, "msg": f"Quedan {self.free_gb:.1f} GB libres: no se inicia la grabacion."}
-        u.suppress, u.force, u.cooldown_until = False, True, 0
         for _ in range(60):                       # esperar a que termine una revision en curso
             if not u.checking:
                 break
             await asyncio.sleep(0.5)
+        if u.checking:
+            return {"ok": False, "msg": "Hay una comprobacion en curso; intenta de nuevo en unos segundos."}
+        u.suppress, u.force, u.cooldown_until = False, True, 0
         u.checking = True
         await self._check(u)
         if u.recording:
@@ -3438,7 +3568,13 @@ def build_report(app: "App") -> str:
         "", "--- Ajustes ---",
     ]
     for k, v in app.settings._cache.items():
-        lines.append(f"{k} = {'<configurado>' if k in SECRET_KEYS and v else ('' if k in SECRET_KEYS else v)}")
+        if k in SECRET_KEYS:
+            shown = "<configurado>" if v else ""
+        elif k == "push_tg_chat" and v:
+            shown = ("…" + v[-4:]) if len(v) > 4 else "…"
+        else:
+            shown = v
+        lines.append(f"{k} = {shown}")
     lines += ["", f"Sessionid: {app.manager.session_state if app.manager else '?'}  |  avisos celular: "
                   f"{json.dumps(app.pusher.configured())}", "", "--- Usuarios ---"]
     for u in app.manager_snapshot():
@@ -3797,6 +3933,32 @@ class Job:
                 "age": int(time.time() - self.created)}
 
 
+RESTART_PORT_WAIT_SECS = 90.0
+
+
+def spawn_independent(args: list[str], cwd: Optional[Path] = None) -> subprocess.Popen:
+    """Lanza una instancia que debe sobrevivir a este proceso (reinicio o autoactualizacion).
+
+    En un .exe onefile de PyInstaller hay que resetear las variables internas del bootloader:
+    sin `PYINSTALLER_RESET_ENVIRONMENT=1` el proceso hijo reutiliza el directorio temporal
+    extraido por el padre en vez de desempaquetar el ejecutable nuevo.
+    """
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    kw: dict[str, Any] = {
+        "cwd": str(cwd or APP_DIR),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if WIN:
+        kw["creationflags"] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    return subprocess.Popen(args, **kw)
+
+
 class App:
     def __init__(self, port: int, open_browser: bool = True, minimized: bool = False, restarted: bool = False):
         self.port, self.open_browser = port, open_browser
@@ -3883,17 +4045,47 @@ class App:
                 self.call(self.manager.stop_user(name))
             except Exception:
                 log.warning("No se pudo detener la grabacion de @%s al quitarlo", name)
-        for r in self.db.q("SELECT id, path FROM recordings WHERE user_id=?", (user_id,)):
-            (THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
-            if delete_files:
+        recs = self.db.q("SELECT id, path FROM recordings WHERE user_id=?", (user_id,))
+        if (delete_files and self.manager is not None
+                and any(self.manager.is_finalizing(int(r["id"])) for r in recs)):
+            u = self.manager.users.get(name)
+            if u is not None:
+                u.suppress = False
+            raise UserError("Hay una grabacion terminandose de procesar; intenta de nuevo en unos segundos.")
+        if delete_files:
+            failed = 0
+            for r in recs:
+                if not _safe_unlink(Path(r["path"])):
+                    failed += 1
+                    continue
                 try:
-                    Path(r["path"]).unlink(missing_ok=True)
-                except OSError as e:
-                    log.warning("No se pudo borrar %s: %s", r["path"], e)
+                    (THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.db.x("DELETE FROM recordings WHERE id=?", (r["id"],))
+            if failed:
+                if self.manager is not None:
+                    u = self.manager.users.get(name)
+                    if u is not None:
+                        u.suppress = False              # la baja no se hizo: que siga vigilado
+                    self.manager._totals_at = 0.0
+                    self.manager.load_users()
+                raise UserError(f"No se pudieron borrar {failed} archivo(s) de @{name}; "
+                                "se conservan en la lista. Cierra el reproductor o libera el "
+                                "archivo y vuelve a intentarlo.")
+        else:
+            for r in recs:
+                try:
+                    (THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
+                except OSError:
+                    pass
         if delete_files:
             shutil.rmtree(Path(self.settings.get("output_dir")) / name, ignore_errors=True)
-        avatar_path(name).unlink(missing_ok=True)
-        (THUMB_DIR / f"live_{name}.jpg").unlink(missing_ok=True)
+        for extra in (avatar_path(name), THUMB_DIR / f"live_{name}.jpg"):
+            try:
+                extra.unlink(missing_ok=True)
+            except OSError:
+                pass
         self.db.x("DELETE FROM recordings WHERE user_id=?", (user_id,))
         self.db.x("DELETE FROM users WHERE id=?", (user_id,))
         if self.manager is not None:
@@ -3949,31 +4141,36 @@ class App:
         self.db.x("UPDATE recordings SET favorite=? WHERE id=?", (1 if value else 0, rec_id))
         return bool(value)
 
-    def delete_recordings(self, name: str, keep_favorites: bool = True) -> tuple[int, int]:
+    def delete_recordings(self, name: str, keep_favorites: bool = True) -> tuple[int, int, int]:
         """Borra todas las grabaciones terminadas de un usuario; las favoritas se conservan."""
         row = self.db.q("SELECT id FROM users WHERE username=?", (name,))
         if not row:
             raise UserError(f"@{name} no esta en la lista.", 404)
         user_id = int(row[0]["id"])
         rows = self.db.q("SELECT id, path, favorite, status FROM recordings WHERE user_id=?", (user_id,))
-        removed, kept = 0, 0
+        removed, kept, failed = 0, 0, 0
         for r in rows:
             if r["status"] in ("recording", "processing"):
                 continue
             if keep_favorites and int(r["favorite"] or 0):
                 kept += 1
                 continue
+            if self.manager is not None and self.manager.is_finalizing(int(r["id"])):
+                continue
+            if not _safe_unlink(Path(r["path"])):
+                failed += 1                          # sin archivo borrado no se borra la fila
+                continue
             try:
-                Path(r["path"]).unlink(missing_ok=True)
-            except OSError as e:
-                log.warning("No se pudo borrar %s: %s", r["path"], e)
-            (THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
+                (THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
+            except OSError:
+                pass
             self.db.x("DELETE FROM recordings WHERE id=?", (r["id"],))
             removed += 1
         if removed and self.manager is not None:
             self.manager._totals_at = 0.0
-        log.info("Borradas %d grabaciones de @%s (favoritas conservadas: %d)", removed, name, kept)
-        return removed, kept
+        log.info("Borradas %d grabaciones de @%s (favoritas conservadas: %d, fallidas: %d)",
+                 removed, name, kept, failed)
+        return removed, kept, failed
 
     # -- trabajos en segundo plano
     def start_job(self, kind: str, target) -> Job:
@@ -4132,6 +4329,8 @@ class App:
                             break
                         f.write(bloque)
                         leido += len(bloque)
+                        if leido > MAX_UPDATE_MB * 1024 * 1024:
+                            raise UserError("La descarga supera el tamano maximo permitido: no se instala nada.")
                         if total:
                             paso("download", min(95, int(leido * 95 / total)),
                                  f"Descargando… {leido // (1024 * 1024)} de "
@@ -4165,10 +4364,7 @@ class App:
             log.info("Actualizado a %s; reiniciando.", info["version"])
             paso("done", 100, "Reiniciando con la versión nueva…")
             try:
-                subprocess.Popen([str(exe), "--port", str(self.port), "--no-browser", "--restarted"],
-                                 cwd=str(APP_DIR), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=(0x00000008 | 0x00000200) if WIN else 0)
+                spawn_independent([str(exe), "--port", str(self.port), "--no-browser", "--restarted"])
             except OSError as e:
                 raise UserError(f"Se instaló la versión nueva pero no se pudo reiniciar: {e}. "
                                 "Ábrelo a mano.")
@@ -4271,11 +4467,21 @@ class App:
             except Exception:
                 pass
         httpd = None
-        for _ in range(40 if self.restarted else 2):   # al reiniciar, esperar a que el anterior suelte el puerto
+        deadline = time.monotonic() + RESTART_PORT_WAIT_SECS if self.restarted else 0.0
+        tries = 0
+        while True:
             try:
                 httpd = Server(("127.0.0.1", self.port), handler)
                 break
             except OSError:
+                tries += 1
+                if self.restarted:
+                    # El proceso anterior puede tardar en finalizar grabaciones y su watchdog
+                    # de cierre es de 30 s. Hay que esperar mas que el, no rendirse a los 20 s.
+                    if time.monotonic() >= deadline:
+                        break
+                elif tries >= 2:
+                    break
                 time.sleep(0.5)
         if httpd is None:
             if probe_instance(self.port):
@@ -4386,11 +4592,7 @@ class App:
             self._cleanup_instance()
             args = [sys.executable] + ([] if FROZEN else [str(Path(__file__).resolve())])
             args += ["--port", str(self.port), "--no-browser", "--restarted"]
-            env = dict(os.environ)
-            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # el .exe nuevo debe descomprimirse por su cuenta
-            subprocess.Popen(args, cwd=str(APP_DIR), env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=(0x00000008 | 0x00000200) if WIN else 0)   # DETACHED | NEW_PROCESS_GROUP
+            spawn_independent(args)
             if self.tray:
                 self.tray.stop()
             time.sleep(0.4)
@@ -5347,7 +5549,8 @@ def make_handler(app: App):
             if not n or n > self.MAX_BODY:
                 return {}
             try:
-                return json.loads(self.rfile.read(n).decode("utf-8"))
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+                return data if isinstance(data, dict) else {}
             except Exception:
                 return {}
 
@@ -5422,7 +5625,8 @@ def make_handler(app: App):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception:
-                log.error("Error en la API %s %s\n%s", method, self.path, traceback.format_exc())
+                # Solo la ruta: la query puede llevar la clave del panel (?t=...).
+                log.error("Error en la API %s %s\n%s", method, urlparse(self.path).path, traceback.format_exc())
                 try:
                     self._json({"error": "Error interno (ver log)"}, 500)
                 except Exception:
@@ -5459,6 +5663,7 @@ def make_handler(app: App):
                              "total_gb": round(mgr.total_gb, 1) if mgr.total_gb is not None else None,
                              "low": mgr.low_space},
                     "jobs": app.active_jobs(),
+                    "finalizing": mgr.finalizing_count(),
                     "bot": app.bot_status(),
                     "update": app.update_state(),
                     "tray": app.tray is not None,
@@ -5526,10 +5731,10 @@ def make_handler(app: App):
                 if action == "recordings" and method == "DELETE":
                     keep = qs.get("keep_favorites", ["1"])[0] != "0"
                     try:
-                        removed, kept = app.delete_recordings(name, keep_favorites=keep)
+                        removed, kept, failed = app.delete_recordings(name, keep_favorites=keep)
                     except UserError as e:
                         return self._json({"error": str(e)}, e.code)
-                    return self._json({"ok": True, "removed": removed, "kept": kept})
+                    return self._json({"ok": True, "removed": removed, "kept": kept, "failed": failed})
                 if method != "POST":
                     return self._json({"error": "metodo"}, 405)
                 if action in ("enabled", "auto_record"):
@@ -5559,8 +5764,9 @@ def make_handler(app: App):
                 row = app.db.q("SELECT r.*, u.username FROM recordings r JOIN users u ON u.id=r.user_id WHERE r.id=?", (int(m[1]),))
                 if not row:
                     return self._json({"error": "no existe"}, 404)
-                if row[0]["status"] == "recording":
-                    return self._json({"error": "Detiene la grabacion antes de borrarla."}, 409)
+                if (row[0]["status"] in ("recording", "processing")
+                        or (mgr is not None and mgr.is_finalizing(int(m[1])))):
+                    return self._json({"error": "La grabacion aun esta en curso o procesandose; espera a que termine."}, 409)
                 try:
                     Path(row[0]["path"]).unlink(missing_ok=True)
                 except OSError as e:
@@ -5581,6 +5787,9 @@ def make_handler(app: App):
                 row = app.db.q("SELECT * FROM recordings WHERE id=?", (rec_id,))
                 if not row or not Path(row[0]["path"]).is_file():
                     return self._json({"error": "Archivo no encontrado"}, 404)
+                if (row[0]["status"] in ("recording", "processing")
+                        or (mgr is not None and mgr.is_finalizing(rec_id))):
+                    return self._json({"error": "Espera a que la grabacion termine de procesarse antes de analizarla."}, 409)
                 exe = find_ffmpeg(s)
                 if not exe:
                     return self._json({"error": "No se encuentra ffmpeg."}, 500)
@@ -5606,6 +5815,8 @@ def make_handler(app: App):
                 row = app.db.q("SELECT * FROM recordings WHERE id=?", (rec_id,))
                 if not row or not Path(row[0]["path"]).is_file():
                     return self._json({"error": "Archivo no encontrado"}, 404)
+                if row[0]["status"] != "done" or (mgr is not None and mgr.is_finalizing(rec_id)):
+                    return self._json({"error": "Solo se pueden reparar grabaciones ya terminadas."}, 409)
                 exe = find_ffmpeg(s)
                 if not exe:
                     return self._json({"error": "No se encuentra ffmpeg."}, 500)
@@ -5619,13 +5830,14 @@ def make_handler(app: App):
                     try:
                         job.message = "Analizando el video..."
                         h = analyze_video(exe, src, dur)
-                        dst = src.with_name(src.stem + "_reparado.mp4")
+                        dst = unique_path(src.parent, src.stem + "_reparado", ".mp4")
                         tail = float(h.get("tail_secs") or 0)
                         job.message = ("Recortando el final sin imagen..." if tail > 3
                                        else "Reparando (recodificando)...")
                         if not repair_video(exe, src, dst, h["frames"] or 0, dur,
                                             progress=lambda f, secs: setattr(job, "progress", f),
-                                            video_secs=float(h.get("video_span") or 0), tail_secs=tail):
+                                            video_secs=float(h.get("video_span") or 0), tail_secs=tail,
+                                            video_end=float(h.get("video_end") or 0)):
                             raise RuntimeError("No se pudo reparar (ver Diagnostico).")
                         new_dur = probe_duration(exe, dst) or dur
                         note = (f"Recortado: sin imagen los últimos {fmt_secs(tail)} (a partir de #{rec_id})"
@@ -5652,7 +5864,8 @@ def make_handler(app: App):
                                 "WHERE r.session_id=? ORDER BY r.id", (sid,))
                 if len(rows) < 2:
                     return self._json({"error": "Esa sesion no tiene varios archivos que unir."}, 400)
-                if any(r["status"] != "done" for r in rows):
+                if (any(r["status"] != "done" for r in rows)
+                        or (mgr is not None and any(mgr.is_finalizing(int(r["id"])) for r in rows))):
                     return self._json({"error": "Espera a que terminen de procesarse los archivos."}, 409)
                 recs = [dict(r) for r in rows]
                 paths = [Path(r["path"]) for r in recs]
@@ -5689,12 +5902,19 @@ def make_handler(app: App):
                              "done", "unido", f"Unido de {len(recs)} archivos (sesion {sid})"))
                         make_thumb(exe, merged, dur, THUMB_DIR / f"{new_id}.jpg")
                         mgr._totals_at = 0.0
+                        deleted = failed_delete = 0
                         if delete_orig:
                             for r in recs:
                                 if not int(r.get("favorite") or 0):
-                                    mgr._purge_recording(int(r["id"]), Path(r["path"]))
-                        job.result = {"id": new_id, "file": merged.name, "deleted": delete_orig}
-                        job.message, job.progress = "Video unido listo", 1.0
+                                    if mgr._purge_recording(int(r["id"]), Path(r["path"])):
+                                        deleted += 1
+                                    else:
+                                        failed_delete += 1
+                        job.result = {"id": new_id, "file": merged.name,
+                                      "deleted": deleted, "delete_failed": failed_delete}
+                        job.message = ("Video unido listo" if not failed_delete else
+                                       f"Video unido listo; {failed_delete} original(es) no se pudieron borrar")
+                        job.progress = 1.0
                     finally:
                         VIDEO_JOB_LOCK.release()
 
@@ -5822,7 +6042,7 @@ def make_handler(app: App):
             s = app.settings
             clean: dict[str, str] = {}
             if "output_dir" in body:
-                d = str(body["output_dir"]).strip()
+                d = str(body["output_dir"] or "").strip()
                 if not d:
                     return self._json({"error": "La carpeta de grabaciones no puede estar vacia."}, 400)
                 try:
@@ -5836,7 +6056,7 @@ def make_handler(app: App):
             if "check_interval" in body:
                 try:
                     clean["check_interval"] = str(max(15, min(3600, int(float(body["check_interval"])))))
-                except ValueError:
+                except (TypeError, ValueError):
                     return self._json({"error": "Intervalo no valido."}, 400)
             if body.get("quality") in ("max", "hd", "sd"):
                 clean["quality"] = body["quality"]

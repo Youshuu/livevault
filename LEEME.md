@@ -1,9 +1,22 @@
-# LiveVault 1.8.3
+# LiveVault 1.8.4
 
 Vigila usuarios de TikTok y graba sus lives automáticamente (varios a la vez).
 Vive en la bandeja del sistema, te avisa cuando alguien entra en vivo y puede iniciar solo al encender el PC.
 
 Descarga: **[última versión](../../releases/latest)** · Novedades: [CHANGELOG.md](CHANGELOG.md)
+
+### Novedades de la 1.8.4
+
+- **Más estable frente a los límites de TikTok y los cortes de red**: el limitador de consultas ya
+  espacia de verdad las peticiones concurrentes, respeta la pausa global y un fallo de red al
+  reconectar ya no anuncia «Directo terminado» antes de tiempo.
+- **Borrado y reparación más seguros**: si Windows no deja borrar un archivo, la grabación sigue en
+  la lista (no se pierde el rastro ni se libera espacio ficticio). La reparación rápida conserva
+  todo el video aunque empezara después que el audio y repetirla no duplica la entrada.
+- **La actualización automática reinicia bien el `.exe`** aunque haya grabaciones cerrándose, y el
+  panel sigue refrescando el cajón mientras termina de procesar un video.
+- **Menos trabajo innecesario**: el panel deja de reconstruir todas las tarjetas cada pocos
+  segundos, las tareas pesadas de ffmpeg tienen un cupo acotado y los avisos usan una cola.
 
 ### Novedades de la 1.8.3
 

@@ -305,6 +305,66 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
             async with gate:
                 pass
 
+    async def test_concurrent_requests_are_really_spaced(self):
+        gate = app.NetGate(4, 0.05)
+        starts: list[float] = []
+
+        async def work():
+            async with gate:
+                starts.append(asyncio.get_running_loop().time())
+
+        await asyncio.gather(*[work() for _ in range(8)])
+        starts.sort()
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        self.assertGreaterEqual(min(gaps), 0.04, f"hubo una rafaga: {gaps}")
+        self.assertGreaterEqual(starts[-1] - starts[0], 0.3, starts)
+
+    async def test_pause_is_rechecked_after_waiting_for_the_semaphore(self):
+        gate = app.NetGate(1, 0.0)
+
+        async def first():
+            async with gate:
+                await asyncio.sleep(0.02)
+                gate.block_until = time.time() + 5
+
+        async def queued():
+            await asyncio.sleep(0.005)
+            async with gate:
+                return "entro"
+
+        first_task = asyncio.create_task(first())
+        queued_task = asyncio.create_task(queued())
+        result = await asyncio.gather(first_task, queued_task, return_exceptions=True)
+        self.assertIsInstance(result[1], app.EngineError)
+        self.assertTrue(result[1].paused)
+
+    async def test_cancel_during_pacing_does_not_leak_a_semaphore_slot(self):
+        gate = app.NetGate(1, 0.2)
+
+        async def holder():
+            async with gate:
+                await asyncio.sleep(0.02)
+
+        async def waiter():
+            async with gate:
+                return "no deberia llegar"
+
+        async def late():
+            async with gate:
+                return "ok"
+
+        holding = asyncio.create_task(holder())
+        await asyncio.sleep(0)
+        waiting = asyncio.create_task(waiter())
+        await asyncio.sleep(0.05)                   # ya tiene el permiso y espera su turno
+        waiting.cancel()
+        try:
+            await waiting
+        except asyncio.CancelledError:
+            pass
+        await holding
+        self.assertEqual(await asyncio.wait_for(late(), 0.6), "ok")
+
 
 class MaintenanceTests(unittest.TestCase):
     """Retencion y pausa por poco espacio (sin tocar la grabacion en curso)."""
@@ -412,13 +472,13 @@ class FavoritesTests(unittest.TestCase):
         with self.assertRaises(app.UserError):
             app.App.set_favorite(stub, 99999, True)
 
-        removed, kept = app.App.delete_recordings(stub, "u", keep_favorites=True)
-        self.assertEqual((removed, kept), (0, 2))
+        removed, kept, failed = app.App.delete_recordings(stub, "u", keep_favorites=True)
+        self.assertEqual((removed, kept, failed), (0, 2, 0))
         self.assertTrue(rows["a"][1].exists() and rows["b"][1].exists())
         self.assertTrue(rows["c"][1].exists(), "una grabacion en curso no se toca")
 
-        removed, kept = app.App.delete_recordings(stub, "u", keep_favorites=False)
-        self.assertEqual((removed, kept), (2, 0))
+        removed, kept, failed = app.App.delete_recordings(stub, "u", keep_favorites=False)
+        self.assertEqual((removed, kept, failed), (2, 0, 0))
         self.assertFalse(rows["a"][1].exists() or rows["b"][1].exists())
         self.assertTrue(rows["c"][1].exists())
         self.assertEqual({r["id"] for r in db.q("SELECT id FROM recordings")}, {rows["c"][0]})

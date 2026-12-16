@@ -7,6 +7,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -176,6 +177,18 @@ class InstallGuardTests(unittest.TestCase):
         finally:
             app.FROZEN = original
         self.assertIn("código fuente", str(ctx.exception))
+
+
+class SpawnTests(unittest.TestCase):
+    def test_independent_process_resets_pyinstaller_environment(self):
+        sentinel = object()
+        with mock.patch.object(app.subprocess, "Popen", return_value=sentinel) as popen:
+            result = app.spawn_independent(["C:/LiveVault/LiveVault.exe", "--restarted"])
+        self.assertIs(result, sentinel)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][0], "C:/LiveVault/LiveVault.exe")
+        self.assertEqual(kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertIsNot(kwargs["env"], app.os.environ, "no debe mutar el entorno del proceso actual")
 
 
 class ApiTests(unittest.TestCase):

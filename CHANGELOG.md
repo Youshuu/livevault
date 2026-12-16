@@ -1,3 +1,59 @@
+# Cambios de la 1.8.4
+
+Correcciones de fiabilidad y rendimiento a partir de una auditoría y de reproducciones reales.
+
+## Concurrencia y grabaciones
+
+- **El limitador de TikTok ahora sí espacia las peticiones**: antes, varias consultas concurrentes
+  calculaban la misma espera y salían en ráfaga; además la pausa global no se volvía a comprobar
+  para una consulta que ya estaba esperando. Ahora se reserva un turno por consulta, se revisa la
+  pausa después de obtener el permiso y cancelar no deja el semáforo bloqueado.
+- **Ya no se anuncia «Directo terminado» por un fallo de red**: si no se puede confirmar el estado,
+  la sesión sigue abierta y se reintenta. Solo dos respuestas explícitas de «sin directo» cierran
+  la sesión.
+- **Pausar un usuario mientras se le está comprobando ya no inicia una grabación**: la condición
+  de auto grabación y el arranque vuelven a comprobar que el usuario siga activo. «Grabar ahora»
+  en un usuario pausado devuelve un aviso claro en vez de ignorar la pausa.
+- **La «reparación» rápida ya no recorta video real** cuando el video empezó después que el audio:
+  el corte usa la marca de fin absoluta del video, no solo su duración. Repetir «Reparar» crea
+  copias con nombres distintos en vez de dos filas apuntando al mismo archivo.
+
+## Borrado y actualización
+
+- **Si un archivo no se puede borrar, su fila no desaparece**: afecta a la retención automática, al
+  borrado masivo y a eliminar usuario con archivos. Ya no se libera espacio en la base de datos
+  mientras el video sigue ocupando disco ni se dejan huérfanos que reaparecen al reiniciar. El
+  borrado masivo informa cuántos archivos no pudo eliminar.
+- **Autoactualización arreglada en el `.exe`**: el proceso nuevo se lanza con el entorno de
+  PyInstaller reseteado (antes podía reutilizar el directorio temporal y el código viejos) y espera
+  hasta 90 s a que la instancia anterior termine de cerrar sus grabaciones, en vez de rendirse a
+  los 20 s. La descarga también respeta el límite máximo aunque el servidor no informe del tamaño.
+
+## Panel, seguridad y rendimiento
+
+- **El cajón de directos sigue refrescándose mientras se procesa un video** y los botones de
+  analizar/borrar se ocultan durante el procesamiento. El servidor rechaza esas operaciones con
+  un 409 mientras `_finalize` usa el archivo.
+- **Menos redibujados del panel**: los contadores que cambian cada pocos segundos se actualizan en
+  su sitio; las tarjetas ya no se reconstruyen enteras si no cambió nada importante. El cajón
+  siempre libera su bloqueo de carga aunque falle una petición.
+- **El token del panel ya no viaja en la query de cada llamada a la API** y los logs redactan
+  también `?t=` y los tracebacks de excepciones, no solo el mensaje.
+- **Trabajo pesado acotado**: la finalización (ffprobe, miniaturas, análisis) usa un máximo de dos
+  cupos para no competir con todas las grabaciones a la vez; la copia de seguridad diaria se hace
+  fuera del hilo del monitor y los avisos usan una cola con un solo hilo en vez de crear un hilo
+  por notificación. El respaldo con yt-dlp recibe el proxy y la sessionid configurados.
+- Validaciones más estrictas de cuerpos JSON y de ajustes numéricos.
+
+## Pruebas
+
+- **112 pruebas unitarias** (incluyen concurrencia del limitador, pausa/cancelación, offline
+  desconocido, borrado fallido, redacción de tracebacks, carrera al pausar, cupos de medios, cola
+  de avisos y espera de reinicio) y **77 comprobaciones de smoke** (incluye reparar dos veces y rechazar el
+  borrado de una grabación en procesamiento).
+
+---
+
 # Cambios de la 1.8.3
 
 Arreglos a partir de un diagnóstico real (27/11/2026): TikTok dejó de devolver JSON durante una hora
