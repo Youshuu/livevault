@@ -147,7 +147,7 @@ pre{background:#0b0d11;border:1px solid var(--line);border-radius:10px;padding:1
           stroke-width="19" stroke-linejoin="round"/>
   </svg>
   <h1>Live<span>Vault</span></h1>
-  <span id="chipVer" class="chip" title="Versión de LiveVault">v1.8.4</span>
+  <span id="chipVer" class="chip" title="Versión de LiveVault">v1.8.5</span>
   <span id="chipEngine" class="chip">motor…</span>
   <span id="chipFfmpeg" class="chip">ffmpeg…</span>
   <span id="chipDisk" class="chip" style="display:none">disco…</span>
@@ -539,7 +539,7 @@ async function poll() {
     if (data.app_version) $('#chipVer').textContent = 'v' + data.app_version;
     const sig = stateSignature(data);
     if (sig !== lastSig) { lastSig = sig; render(); } else updateVolatile(data);
-    if (openUser && (data.jobs > 0 || data.finishing > 0 ||
+    if (openUser && (data.jobs > 0 || data.finalizing > 0 ||
                      (state.users.find(u => u.username === openUser) || {}).status === 'recording')) loadRecs();
   } catch (e) {
     $('#banners').innerHTML = '<div class="banner warn">Sin conexión con el programa. Si lo cerraste, vuelve a abrirlo.</div>';
@@ -631,9 +631,9 @@ function recRow(x, nested) {
       <button class="btn small" data-fav="${x.id}" data-val="${x.favorite ? 1 : 0}" title="${x.favorite ? 'Quitar de favoritas' : 'Marcar como favorita: no se borra al borrar todas'}">${x.favorite ? '★' : '☆'}</button>
       ${x.exists && x.status === 'recording' ? `<a class="btn small" href="${withToken('/files/' + x.id)}" target="_blank" title="Ver mientras se graba (empieza desde el principio; recarga para seguir)">👁 Ver</a>` : ''}
       ${x.exists && x.status !== 'recording' ? `<a class="btn small" href="${withToken('/files/' + x.id)}" target="_blank" title="Reproducir">▶</a> <a class="btn small" href="${withToken('/files/' + x.id + '?dl=1')}" title="Descargar">⬇</a>` : (x.exists ? '' : '<span style="color:var(--muted);font-size:12px">archivo no encontrado</span>')}
-      ${x.exists && x.status !== 'recording' && x.status !== 'processing' ? `<button class="btn small" data-an="${x.id}" title="Analizar el video (detecta tramos congelados)">🔍</button>` : ''}
-      ${x.exists && x.status === 'done' ? `<button class="btn small" data-fix="${x.id}" title="Crear una copia sincronizada (recorta el final sin imagen o regenera las marcas de tiempo)">🛠</button>` : ''}
-      ${x.status !== 'recording' && x.status !== 'processing' ? `<button class="btn small danger" data-del="${x.id}" title="Borrar">🗑</button>` : ''}</td></tr>`;
+      ${x.exists && x.status !== 'recording' && x.status !== 'processing' && !x.finalizing ? `<button class="btn small" data-an="${x.id}" title="Analizar el video (detecta tramos congelados)">🔍</button>` : ''}
+      ${x.exists && x.status === 'done' && !x.finalizing ? `<button class="btn small" data-fix="${x.id}" title="Crear una copia sincronizada (recorta el final sin imagen o regenera las marcas de tiempo)">🛠</button>` : ''}
+      ${x.status !== 'recording' && x.status !== 'processing' && !x.finalizing ? `<button class="btn small danger" data-del="${x.id}" title="Borrar">🗑</button>` : ''}</td></tr>`;
 }
 
 async function loadRecs() {
@@ -662,7 +662,7 @@ async function loadRecs() {
         <span>${s.count} archivos · ${fmtDur(s.duration_sec)} · ${fmtBytes(s.size_bytes)}</span>
         <span class="spacer"></span>
         ${s.can_merge ? `<button class="btn small" data-merge="${s.id}" data-count="${s.count}" title="Unir los trozos en un solo archivo, sin recodificar">🔗 Unir</button>`
-                      : `<span>${s.status === 'done' ? 'no se puede unir' : 'en curso'}</span>`}
+                      : `<span>${s.status === 'done' && !s.finalizing ? 'no se puede unir' : 'en curso'}</span>`}
         </div></td></tr>`;
       return head + s.files.map(f => recRow(f, true)).join('');
     }).join('');

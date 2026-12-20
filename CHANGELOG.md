@@ -1,3 +1,38 @@
+# Cambios de la 1.8.5
+
+Correcciones de seguridad, privacidad y grabación encontradas en una auditoría.
+
+## Seguridad y privacidad
+
+- **«Detectar chat» ya no autoriza antes de tiempo**: la ruta solo devuelve el chat candidato y se
+  guarda únicamente cuando aceptas. Cancelar deja la configuración como estaba.
+- **Paquete de soporte sin rutas ni chat**: `ajustes.json` también sustituye las rutas locales por
+  etiquetas y enmascara el id del chat de Telegram.
+
+## Grabación y sesión
+
+- **Pausar y reanudar durante un directo vuelve a grabar**: «Reanudar» limpia el bloqueo que dejaba
+  la pausa en el directo en curso.
+- **El aviso «Directo terminado» espera a que terminen todos los archivos**, aunque el análisis
+  tarde más de 3 minutos.
+- **El análisis manual comparte el turno de los trabajos de video**: si hay una unión o reparación
+  en curso, avisa en vez de lanzar otro ffmpeg.
+- **Una comprobación de `sessionid` en curso ya no pisa una cookie nueva.**
+
+## Panel y mantenimiento
+
+- **El cajón vuelve a refrescarse mientras se procesa un video** y oculta Analizar, Reparar,
+  Borrar y Unir hasta que la finalización termina de verdad.
+- El borrado individual actualiza el total al momento y tolera un fallo al borrar la miniatura.
+- Cambiar solo la carpeta de grabaciones recalcula el espacio libre sin esperar a la siguiente limpieza.
+- Eliminada una función de compatibilidad sin uso (`check_session_sync`).
+
+## Pruebas
+
+- 8 pruebas nuevas (120 unitarias). El smoke de API mantiene sus 77 comprobaciones.
+
+---
+
 # Cambios de la 1.8.4
 
 Correcciones de fiabilidad y rendimiento a partir de una auditoría y de reproducciones reales.

@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 FROZEN = bool(getattr(sys, "frozen", False))
 WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if WIN else 0
@@ -981,11 +981,6 @@ def check_session_info(sid: str, proxy: str) -> dict:
         log.info("Chequeo de sessionid sin resultado (%s)", type(e).__name__)
         return {"state": "unknown", "account": "", "nickname": ""}
     return _parse_session_payload(body)
-
-
-def check_session_sync(sid: str, proxy: str) -> str:
-    """Compatibilidad: solo el estado."""
-    return check_session_info(sid, proxy)["state"]
 
 
 class EngineError(Exception):
@@ -2073,6 +2068,8 @@ class Manager:
                 info = await asyncio.to_thread(check_session_info, sid, self.s.get("proxy").strip())
         except EngineError:
             info = {"state": "unknown", "account": "", "nickname": ""}
+        if sid != self.s.get("session_id").strip():
+            return {"state": "unknown", "account": "", "nickname": ""}
         self.session_checked = time.time()
         if info.get("account"):
             self.session_account = info["account"]
@@ -2110,6 +2107,8 @@ class Manager:
                                                            self.s.get("proxy").strip())
                     except EngineError:
                         info = {"state": "unknown", "account": "", "nickname": ""}
+                    if sid != self.s.get("session_id").strip():
+                        continue                 # la cookie cambio durante la comprobacion: descartar el resultado
                     res = info.get("state", "unknown")
                     if info.get("account"):
                         self.session_account = info["account"]
@@ -2401,12 +2400,11 @@ class Manager:
                               peak: Optional[int]) -> None:
         """Aviso al terminar el directo, cuando ya estan procesados todos sus archivos."""
         try:
-            for _ in range(180):
-                if self.stopping:
-                    return
-                if not any(self.is_finalizing(rid) for rid in rec_ids):
-                    break
+            # Un analisis largo puede tardar minutos: el aviso espera a que terminen todos sus archivos.
+            while not self.stopping and any(self.is_finalizing(rid) for rid in rec_ids):
                 await asyncio.sleep(1)
+            if self.stopping:
+                return
             if u.session_reported == session_id:
                 return
             rows = self.db.q("SELECT id, duration_sec, size_bytes FROM recordings "
@@ -3535,6 +3533,12 @@ def backup_summary() -> str:
     return f"copias: {len(files)}, ultima {last:%Y-%m-%d %H:%M}"
 
 
+def _mask_chat(v: Any) -> str:
+    """Deja visibles solo los ultimos 4 caracteres de un id de chat."""
+    v = str(v or "")
+    return ("…" + v[-4:]) if len(v) > 4 else ("…" if v else "")
+
+
 def build_report(app: "App") -> str:
     ex = find_ffmpeg(app.settings)
     ok, why = Engine.available()
@@ -3545,8 +3549,7 @@ def build_report(app: "App") -> str:
     if bot.get("error"):
         bot_line += f" · {redact(str(bot['error']))}"
     if bot.get("chat"):
-        chat = str(bot["chat"])
-        bot_line += f" · chat {('…' + chat[-4:]) if len(chat) > 4 else '…'}"
+        bot_line += f" · chat {_mask_chat(bot['chat'])}"
     disk = ""
     if mgr and mgr.free_gb is not None:
         disk = f" | Disco: {mgr.free_gb:.1f} GB libres de {mgr.total_gb:.1f} GB"
@@ -3571,7 +3574,7 @@ def build_report(app: "App") -> str:
         if k in SECRET_KEYS:
             shown = "<configurado>" if v else ""
         elif k == "push_tg_chat" and v:
-            shown = ("…" + v[-4:]) if len(v) > 4 else "…"
+            shown = _mask_chat(v)
         else:
             shown = v
         lines.append(f"{k} = {shown}")
@@ -3609,7 +3612,11 @@ def build_support(app: "App") -> bytes:
         z.writestr("reporte.txt", build_report(app))
         for name in ("errores", "actividad"):
             z.writestr(f"logs/{name}.log", scrub_paths(redact(tail_file(LOG_DIR / f"{name}.log", 1500))))
-        z.writestr("ajustes.json", json.dumps(app.settings.public(), ensure_ascii=False, indent=2))
+        ajustes = app.settings.public()
+        for k, v in ajustes.items():
+            if isinstance(v, str):
+                ajustes[k] = _mask_chat(v) if k == "push_tg_chat" else scrub_paths(v)
+        z.writestr("ajustes.json", json.dumps(ajustes, ensure_ascii=False, indent=2))
         users = app.db.q("SELECT username, nickname, enabled, auto_record, added_at, notified_room "
                          "FROM users ORDER BY username")
         z.writestr("usuarios.json", json.dumps(users, ensure_ascii=False, indent=2))
@@ -4104,12 +4111,18 @@ class App:
         if not row:
             raise UserError(f"@{name} no esta en la lista.", 404)
         was_recording = False
+        was_enabled = True
         if self.manager is not None:
             u = self.manager.users.get(name)
             was_recording = bool(u and u.recording)
+            was_enabled = bool(u.enabled) if u is not None else True
         self.db.x(f"UPDATE users SET {field}=? WHERE id=?", (1 if value else 0, row[0]["id"]))
         if self.manager is not None:
             self.manager.load_users()
+            if field == "enabled" and value and not was_enabled:
+                u = self.manager.users.get(name)
+                if u is not None:
+                    u.suppress, u.cooldown_until = False, 0.0
             if field == "enabled" and not value:
                 try:
                     self.call(self.manager.stop_user(name))
@@ -5699,6 +5712,7 @@ def make_handler(app: App):
                         r["file"] = Path(r["path"]).name
                         r["exists"] = Path(r["path"]).exists()
                         r["thumb"] = (THUMB_DIR / f"{r['id']}.jpg").exists()
+                        r["finalizing"] = bool(mgr is not None and mgr.is_finalizing(int(r["id"])))
                         if r["status"] == "recording":
                             r["size_bytes"] = u.rec_size if u and u.recording else r["size_bytes"]
                             r["duration_sec"] = (time.time() - u.rec_started) if u and u.recording else 0
@@ -5725,7 +5739,9 @@ def make_handler(app: App):
                     sessions = sorted(groups.values(), key=lambda g: g["_last"], reverse=True)
                     for g in sessions:
                         g.pop("_last", None)
+                        g["finalizing"] = any(f["finalizing"] for f in g["files"])
                         g["can_merge"] = (g["count"] > 1 and bool(g["id"]) and g["status"] == "done"
+                                          and not g["finalizing"]
                                           and all(f["status"] == "done" and f["exists"] for f in g["files"]))
                     return self._json({"recordings": recs, "sessions": sessions})
                 if action == "recordings" and method == "DELETE":
@@ -5771,8 +5787,13 @@ def make_handler(app: App):
                     Path(row[0]["path"]).unlink(missing_ok=True)
                 except OSError as e:
                     return self._json({"error": f"No se pudo borrar el archivo: {e}"}, 500)
-                (THUMB_DIR / f"{int(m[1])}.jpg").unlink(missing_ok=True)
+                try:
+                    (THUMB_DIR / f"{int(m[1])}.jpg").unlink(missing_ok=True)
+                except OSError:
+                    pass
                 app.db.x("DELETE FROM recordings WHERE id=?", (int(m[1]),))
+                if mgr is not None:
+                    mgr._totals_at = 0.0
                 return self._json({"ok": True})
             m = re.fullmatch(r"/api/recordings/(\d+)/favorite", path)
             if m and method == "POST":
@@ -5793,22 +5814,27 @@ def make_handler(app: App):
                 exe = find_ffmpeg(s)
                 if not exe:
                     return self._json({"error": "No se encuentra ffmpeg."}, 500)
-                dur = row[0]["duration_sec"] or 0
-                h = analyze_video(exe, Path(row[0]["path"]), dur)
-                app.db.x("UPDATE recordings SET codec=?, width=?, height=?, fps=?, frames=?, "
-                         "frozen_secs=?, ts_bad=?, analyzed_at=? WHERE id=?",
-                         (*analysis_fields(h), rec_id))
-                fz = ", ".join(f"{fmt_secs(a)}-{fmt_secs(b)}" for a, b in h["freezes"][:12])
-                log.info("Analisis manual de %s: codec=%s %s fps=%s fotogramas=%s congelado=%s (%.0f s en %d tramos: %s) "
-                         "tiempos: retrocesos=%d hueco_max=%.1fs desfase_av=%.2f->%.2fs (calidad %s)",
-                         Path(row[0]["path"]).name, h["codec"], h["size"], h["fps"], h["frames"], h["frozen"],
-                         h["frozen_secs"], len(h["freezes"]), fz or "-", h["ts_backwards"], h["ts_maxgap"],
-                         h["av_start"], h["av_end"], row[0]["quality"])
-                return self._json({"codec": h["codec"], "size": h["size"], "fps": h["fps"], "frames": h["frames"],
-                                   "ts_bad": h["ts_bad"], "ts_backwards": h["ts_backwards"], "ts_maxgap": h["ts_maxgap"],
-                                   "av_start": h["av_start"], "av_end": h["av_end"],
-                                   "frozen": h["frozen"], "frozen_secs": h["frozen_secs"], "duration": dur,
-                                   "freezes": [[a, b] for a, b in h["freezes"][:12]]})
+                if not VIDEO_JOB_LOCK.acquire(blocking=False):
+                    return self._json({"error": "Ya hay un trabajo de video en curso. Espera a que termine."}, 409)
+                try:
+                    dur = row[0]["duration_sec"] or 0
+                    h = analyze_video(exe, Path(row[0]["path"]), dur)
+                    app.db.x("UPDATE recordings SET codec=?, width=?, height=?, fps=?, frames=?, "
+                             "frozen_secs=?, ts_bad=?, analyzed_at=? WHERE id=?",
+                             (*analysis_fields(h), rec_id))
+                    fz = ", ".join(f"{fmt_secs(a)}-{fmt_secs(b)}" for a, b in h["freezes"][:12])
+                    log.info("Analisis manual de %s: codec=%s %s fps=%s fotogramas=%s congelado=%s (%.0f s en %d tramos: %s) "
+                             "tiempos: retrocesos=%d hueco_max=%.1fs desfase_av=%.2f->%.2fs (calidad %s)",
+                             Path(row[0]["path"]).name, h["codec"], h["size"], h["fps"], h["frames"], h["frozen"],
+                             h["frozen_secs"], len(h["freezes"]), fz or "-", h["ts_backwards"], h["ts_maxgap"],
+                             h["av_start"], h["av_end"], row[0]["quality"])
+                    return self._json({"codec": h["codec"], "size": h["size"], "fps": h["fps"], "frames": h["frames"],
+                                       "ts_bad": h["ts_bad"], "ts_backwards": h["ts_backwards"], "ts_maxgap": h["ts_maxgap"],
+                                       "av_start": h["av_start"], "av_end": h["av_end"],
+                                       "frozen": h["frozen"], "frozen_secs": h["frozen_secs"], "duration": dur,
+                                       "freezes": [[a, b] for a, b in h["freezes"][:12]]})
+                finally:
+                    VIDEO_JOB_LOCK.release()
             m = re.fullmatch(r"/api/recordings/(\d+)/repair", path)
             if m and method == "POST":
                 rec_id = int(m[1])
@@ -5955,7 +5981,6 @@ def make_handler(app: App):
                         chat, name = app.pusher.telegram_detect_chat()
                 except RuntimeError as e:
                     return self._json({"error": str(e)}, 400)
-                s.set_many({"push_tg_chat": chat})
                 return self._json({"chat_id": chat, "name": name})
             m = re.fullmatch(r"/avatars/([A-Za-z0-9._]+)", path)
             if m and method == "GET":
@@ -6117,7 +6142,7 @@ def make_handler(app: App):
                 app.manager.session_reset()
             if (s.get("push_tg_token"), s.get("push_tg_chat")) != old_tg:
                 app.restart_bot()
-            if {"retention_days", "max_total_gb", "min_free_gb"} & set(clean) and app.manager:
+            if {"output_dir", "retention_days", "max_total_gb", "min_free_gb"} & set(clean) and app.manager:
                 try:                              # aplicar la retencion sin esperar a la siguiente vuelta
                     asyncio.run_coroutine_threadsafe(app.manager._storage_tick(), app.loop)
                 except Exception:

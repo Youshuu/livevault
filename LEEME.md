@@ -1,9 +1,19 @@
-# LiveVault 1.8.4
+# LiveVault 1.8.5
 
 Vigila usuarios de TikTok y graba sus lives automáticamente (varios a la vez).
 Vive en la bandeja del sistema, te avisa cuando alguien entra en vivo y puede iniciar solo al encender el PC.
 
 Descarga: **[última versión](../../releases/latest)** · Novedades: [CHANGELOG.md](CHANGELOG.md)
+
+### Novedades de la 1.8.5
+
+- **«Detectar chat» espera tu confirmación de verdad**: cancelar ya no deja el chat autorizado.
+- **El paquete de soporte oculta también las rutas de `ajustes.json` y el id del chat de Telegram.**
+- **Pausar y reanudar durante un directo vuelve a grabar** ese mismo directo.
+- El resumen de fin de directo espera a que terminen todos los archivos, el análisis manual respeta
+  el turno de los trabajos de video y una comprobación vieja de `sessionid` ya no pisa una nueva.
+- **El cajón de Directos vuelve a refrescarse mientras procesa** y oculta los botones de acción
+  hasta que la grabación está lista de verdad.
 
 ### Novedades de la 1.8.4
 
